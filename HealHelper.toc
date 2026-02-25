@@ -1,0 +1,8 @@
+## Interface: 11200
+## Title: HealHelper
+## Author: @Nelkel on Discord
+## Notes: Minimalist Smart Healing Engine
+## Version: 2.0
+## SavedVariables: HealHelper_Saved
+
+HealHelper.lua
