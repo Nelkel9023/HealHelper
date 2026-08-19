@@ -1,18 +1,22 @@
 --[[
     HealHelper - High Performance Minimalist Healing Engine
-    Vanilla WoW 1.12 - Optimized for SuperWoW & UnitXP
+    Vanilla WoW 1.12 - Optimized for SuperWoW, Nampower & UnitXP_SP3
 ]]
 
 -- Localize table lookups for speed
-local _G = getglobal("_G") or this or {}
+local _G = _G
 local UnitHealth, UnitHealthMax, UnitExists = UnitHealth, UnitHealthMax, UnitExists
 local UnitIsDeadOrGhost, UnitIsFriend, UnitClass = UnitIsDeadOrGhost, UnitIsFriend, UnitClass
+local UnitIsUnit, UnitName, UnitMana = UnitIsUnit, UnitName, UnitMana
 local CastSpellByName, GetSpellName, SpellInfo = CastSpellByName, GetSpellName, SpellInfo
+local TargetUnit, TargetLastTarget, CheckInteractDistance = TargetUnit, TargetLastTarget, CheckInteractDistance
+local GetNumRaidMembers, GetNumPartyMembers = GetNumRaidMembers, GetNumPartyMembers
 local UnitBuff, UnitDebuff = UnitBuff, UnitDebuff
-local GetSpellCooldown = GetSpellCooldown
-local UnitPosition, UnitXP = UnitPosition, UnitXP
+local GetSpellCooldown, GetTime = GetSpellCooldown, GetTime
 local table_insert, table_getn, table_sort = table.insert, table.getn, table.sort
-local string_find, string_lower = string.find, string.lower
+local string_find, string_lower, string_format = string.find, string.lower, string.format
+local math_floor, math_min = math.floor, math.min
+local tonumber, tostring = tonumber, tostring
 
 -- Engine Definition
 local HH = {
@@ -21,6 +25,7 @@ local HH = {
     Debug = false,
     LastAnnounce = "",
     Casting = false,
+    LastCastTime = 0,
 }
 
 -- Settings (Synced to SavedVariables)
@@ -31,6 +36,9 @@ local Config = {
     UseLOS = true,
     HealMode = "smart", -- "smart" or "efficient"
 }
+
+-- UnitXP_SP3 detection (set on ADDON_LOADED)
+local hasUnitXP = false
 
 -- Hidden Tooltip for Parsing
 local scanner = CreateFrame("GameTooltip", "HealHelperScanner", nil, "GameTooltipTemplate")
@@ -52,21 +60,27 @@ f:SetScript("OnEvent", function()
             if HealHelper_Saved[k] == nil then HealHelper_Saved[k] = v end
         end
         Config = HealHelper_Saved
-        
-        -- Enable Nampower/SuperWoW Server Events
+
+        -- Correct UnitXP_SP3 detection: pcall returns (true, true) only when xp3 is active
+        local ok, isXP = pcall(UnitXP, "nop", "nop")
+        hasUnitXP = ok and isXP == true
+
+        -- Enable Nampower Server Events (deprecated in nampower v4.5.0+, harmless)
         if SetCVar then
             SetCVar("NP_EnableSpellStartEvents", "1")
             SetCVar("NP_EnableSpellGoEvents", "1")
         end
     elseif event == "PLAYER_ENTERING_WORLD" then
         HH:Scan()
-        _G.DEFAULT_CHAT_FRAME:AddMessage("|cff00ffcc[HealHelper]|r Engine v2.2 Initialized. /hh")
+        _G.DEFAULT_CHAT_FRAME:AddMessage("|cff00ffcc[HealHelper]|r Engine v2.3 Initialized. /hh")
     elseif event == "SPELL_CAST_EVENT" then
         if arg1 == 1 then -- Success
             HH.Casting = true
+            HH.LastCastTime = GetTime()
         end
     elseif event == "SPELL_START_SELF" then
         HH.Casting = true
+        HH.LastCastTime = GetTime()
     elseif event == "SPELL_GO_SELF" or event == "SPELL_FAILED_SELF" then
         HH.Casting = false
     end
@@ -116,7 +130,7 @@ function HH:Scan()
         end
 
         if match then
-            self:Process(i, name, rankText)
+            self:Process(i, name, rankText, lowName)
         end
         i = i + 1
     end
@@ -129,7 +143,7 @@ function HH:Scan()
     self:DebugPrint("Scan complete. Found " .. table_getn(self.Spells) .. " spells.")
 end
 
-function HH:Process(index, name, rankText)
+function HH:Process(index, name, rankText, lowName)
     local _, _, rank = string_find(rankText or "", "(%d+)")
     rank = tonumber(rank) or 1
     
@@ -157,21 +171,80 @@ function HH:Process(index, name, rankText)
         end
     end
 
-    local avg = (minH and maxH) and (minH + maxH) / 2 or (rank * 100)
+    local avg
+    if minH and maxH then
+        avg = (minH + maxH) / 2
+    else
+        avg = rank * 100
+    end
+
     table_insert(self.Spells, {
         index = index,
         name = name,
+        lowName = lowName,
         rank = rank,
         mana = mana or (rank * 30),
         avg = avg,
-        isHoT = (string_find(string_lower(name), "renew") or string_find(string_lower(name), "rejuv")) and true or false,
-        isShield = string_find(string_lower(name), "shield")
+        isHoT = (string_find(lowName, "renew") or string_find(lowName, "rejuv") or string_find(lowName, "regrowth")) and true or false,
+        isShield = string_find(lowName, "shield")
     })
 end
 
+-- Build lowercase aura-name sets for a unit in ONE pass.
+-- Replaces the old per-candidate HasBuff/HasDebuff tooltip scans (up to 32 tooltip
+-- scans per candidate spell) with at most one tooltip scan per aura slot.
+function HH:UnitAuras(unit)
+    local buffs, debuffs = {}, {}
+
+    local i = 1
+    while true do
+        local tex, _, _, auraID = UnitBuff(unit, i)
+        if not tex then break end
+        local nm = self:AuraName(auraID, unit, i, true)
+        if nm then buffs[nm] = true end
+        i = i + 1
+    end
+
+    i = 1
+    while true do
+        local tex, _, _, auraID = UnitDebuff(unit, i)
+        if not tex then break end
+        local nm = self:AuraName(auraID, unit, i, false)
+        if nm then debuffs[nm] = true end
+        i = i + 1
+    end
+
+    return buffs, debuffs
+end
+
+function HH:AuraName(auraID, unit, slot, isBuff)
+    -- 1. SpellInfo ID path (SuperWoW): no tooltip needed
+    if auraID and SpellInfo then
+        local bname = SpellInfo(auraID)
+        if bname then return string_lower(bname) end
+    end
+    -- 2. Fallback: Tooltip Scan
+    scanner:ClearLines()
+    if isBuff then
+        scanner:SetUnitBuff(unit, slot)
+    else
+        scanner:SetUnitDebuff(unit, slot)
+    end
+    local left = _G["HealHelperScannerTextLeft1"]
+    local line1 = left and left:GetText()
+    if line1 then return string_lower(line1) end
+end
+
 function HH:Heal()
-    if not self.Ready or self.Casting then return end
-    
+    if not self.Ready then return end
+
+    -- Anti-stuck guard: if a cast-start event was missed (nampower queueing,
+    -- server lag, logout), release the lock after 8s instead of healing forever.
+    if self.Casting then
+        if GetTime() - self.LastCastTime < 8 then return end
+        self.Casting = false
+    end
+
     local bestUnit, lowestRatio = nil, 1.0
     local threshold = Config.Threshold / 100
     local pool = {}
@@ -188,14 +261,14 @@ function HH:Heal()
         local ratio = cur / max
         if ratio >= threshold then return end
 
-        -- Fast distance check
-        if UnitIsUnit(u, "player") then
-            -- player always in range
-        elseif type(UnitXP) == "function" then
-            if Config.UseLOS and UnitXP("inSight", "player", u) == false then return end
-            if (UnitXP("distanceBetween", "player", u) or 100) > 40 then return end
-        elseif not CheckInteractDistance(u, 4) then
-            return
+        -- Fast distance check (player always in range)
+        if not UnitIsUnit(u, "player") then
+            if hasUnitXP then
+                if Config.UseLOS and UnitXP("inSight", "player", u) == false then return end
+                if (UnitXP("distanceBetween", "player", u) or 100) > 40 then return end
+            elseif not CheckInteractDistance(u, 4) then
+                return
+            end
         end
 
         pool[guid] = { unit = u, ratio = ratio, deficit = max - cur, name = UnitName(u) }
@@ -216,43 +289,48 @@ function HH:Heal()
         for i = 1, GetNumPartyMembers() do AddUnit("party"..i) end
     end
 
-    if bestUnit then
-        local target = pool[bestUnit]
-        local spell = self:PickRank(target.unit, target.deficit, target.ratio)
-        if spell then
-            self:DebugPrint("Heal: " .. target.name .. " (" .. math.floor(target.ratio*100) .. "%) via " .. spell.name .. " R" .. spell.rank)
-            
-            -- Shields require explicit targeting in Vanilla
-            if spell.isShield then
-                if not UnitIsUnit(target.unit, "player") then
-                    TargetUnit(target.unit)
-                end
-                CastSpellByName(spell.name .. "(Rank " .. spell.rank .. ")")
-            else
-                CastSpellByName(spell.name .. "(Rank " .. spell.rank .. ")", target.unit)
-            end
-            
-            self:Msg(target.name, spell.name, spell.rank)
+    if not bestUnit then return end
+
+    local target = pool[bestUnit]
+    local spell = self:PickRank(target.unit, target.deficit, target.ratio)
+    if not spell then return end
+
+    self:DebugPrint("Heal: " .. target.name .. " (" .. math_floor(target.ratio*100) .. "%) via " .. spell.name .. " R" .. spell.rank)
+
+    -- Shields require explicit targeting in Vanilla
+    if spell.isShield then
+        local hadTarget = UnitExists("target")
+        if not UnitIsUnit(target.unit, "player") then
+            TargetUnit(target.unit)
         end
+        CastSpellByName(spell.name .. "(Rank " .. spell.rank .. ")")
+        if hadTarget and not UnitIsUnit(target.unit, "player") then
+            TargetLastTarget() -- restore previous target
+        end
+    else
+        CastSpellByName(spell.name .. "(Rank " .. spell.rank .. ")", target.unit)
     end
+    
+    self:Msg(target.name, spell.name, spell.rank)
 end
 
 function HH:PickRank(unit, deficit, ratio)
     local curMana = UnitMana("player")
     local hots, directs = {}, {}
     local hotThreshold = Config.HoTThreshold / 100
+    local buffs, debuffs = self:UnitAuras(unit)
     
     for _, s in ipairs(self.Spells) do
         if s.mana <= curMana then
             local valid = true
             
-            -- Buff/Debuff/Cooldown checks
-            if (s.isHoT or s.isShield) and self:HasBuff(unit, s.name) then valid = false end
+            -- Buff/Debuff/Cooldown checks (single aura pass, cached name sets)
+            if (s.isHoT or s.isShield) and buffs[s.lowName] then valid = false end
             
             if valid and s.isShield then
                 local start, duration = GetSpellCooldown(s.index, "spell")
                 if duration and duration > 1.5 then valid = false end
-                if valid and self:HasDebuff(unit, "Weakened Soul") then valid = false end
+                if valid and debuffs["weakened soul"] then valid = false end
             end
             
             if valid then
@@ -273,11 +351,7 @@ function HH:PickRank(unit, deficit, ratio)
     if ratio >= hotThreshold then
         if table_getn(hots) > 0 then
             candidates = hots
-        else
-            candidates = directs -- Fallback if no valid HoT available
         end
-    else
-        -- Rescue mode: Stick to Directs only
     end
 
     local n = table_getn(candidates)
@@ -286,60 +360,23 @@ function HH:PickRank(unit, deficit, ratio)
     if Config.HealMode == "efficient" then
         local best, maxScore = nil, -1
         for _, s in ipairs(candidates) do
-            local score = math.min(s.avg, deficit) / s.mana
+            local score = math_min(s.avg, deficit) / s.mana
             if score > maxScore then maxScore = score best = s end
         end
         return best
     else -- smart
-        -- Find smallest rank that covers deficit
+        -- Sort ascending by heal size so "smallest rank that covers deficit"
+        -- is truly the smallest heal that gets the job done (best mana economy).
+        table_sort(candidates, function(a, b)
+            if a.avg ~= b.avg then return a.avg < b.avg end
+            return a.rank < b.rank
+        end)
         for _, s in ipairs(candidates) do
             if s.avg >= deficit then return s end
         end
-        -- Fallback to highest affordable
+        -- Fallback to biggest affordable
         return candidates[n]
     end
-end
-
-function HH:HasBuff(unit, spellName)
-    local lowSeek = string_lower(spellName)
-    for i = 1, 32 do
-        local tex, _, _, auraID = UnitBuff(unit, i)
-        if not tex then break end
-        
-        -- 1. Check via SpellInfo ID (SuperWoW)
-        if auraID and SpellInfo then
-            local bname = SpellInfo(auraID)
-            if bname and string_lower(bname) == lowSeek then return true end
-        end
-        
-        -- 2. Fallback: Tooltip Scan
-        scanner:ClearLines()
-        scanner:SetUnitBuff(unit, i)
-        local left = _G["HealHelperScannerTextLeft1"]
-        local line1 = left and left:GetText()
-        if line1 and string_lower(line1) == lowSeek then return true end
-    end
-    return false
-end
-
-function HH:HasDebuff(unit, spellName)
-    local lowSeek = string_lower(spellName)
-    for i = 1, 16 do
-        local tex, _, _, auraID = UnitDebuff(unit, i)
-        if not tex then break end
-        
-        if auraID and SpellInfo then
-            local bname = SpellInfo(auraID)
-            if bname and string_lower(bname) == lowSeek then return true end
-        end
-        
-        scanner:ClearLines()
-        scanner:SetUnitDebuff(unit, i)
-        local left = _G["HealHelperScannerTextLeft1"]
-        local line1 = left and left:GetText()
-        if line1 and string_lower(line1) == lowSeek then return true end
-    end
-    return false
 end
 
 function HH:Msg(target, spell, rank)
@@ -365,7 +402,7 @@ function HH:Dump()
     end
     _G.DEFAULT_CHAT_FRAME:AddMessage("|cff00ffcc[HH] Scanned Spells:|r")
     for i, s in ipairs(self.Spells) do
-        _G.DEFAULT_CHAT_FRAME:AddMessage(string.format("%d: %s R%d (Mana: %d, Avg: %d)", i, s.name, s.rank, s.mana, s.avg))
+        _G.DEFAULT_CHAT_FRAME:AddMessage(string_format("%d: %s R%d (Mana: %d, Avg: %d)", i, s.name, s.rank, s.mana, s.avg))
     end
 end
 
