@@ -1,8 +1,8 @@
 ## Interface: 11200
 ## Title: HealHelper
 ## Author: @Nelkel on Discord
-## Notes: Minimalist Smart Healing Engine (SuperWoW / Nampower / UnitXP_SP3)
-## Version: 2.3
+## Notes: Minimalist Smart Healing Engine (ClassicAPI)
+## Version: 2.4
 ## SavedVariables: HealHelper_Saved
 
 HealHelper.lua

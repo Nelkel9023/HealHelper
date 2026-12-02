@@ -13,7 +13,7 @@ A high-performance minimalist healing engine for Turtle WoW server and World of 
 - Debug mode and spell dumping for troubleshooting.
 
 ## Dependencies
-SuperWoW, UnitXP, Nampower
+ClassicAPI (required). Place `ClassicAPI.dll` in the WoW client root. No SuperWoW, UnitXP_SP3 or Nampower needed.
 
 ## Installation
 Place the HealHelper folder in your World of Warcraft/Interface/AddOns directory.

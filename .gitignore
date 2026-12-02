@@ -1,0 +1,8 @@
+*.bak
+*.old
+*.orig
+*.rej
+*.tmp
+.DS_Store
+Thumbs.db
+WTF/
